@@ -1,0 +1,112 @@
+name: Build APK
+
+on:
+  push:
+    paths: [project.zip, .github/workflows/build-apk.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ekstrak project.zip dengan aman
+        run: |
+          python3 - <<'PY'
+          import stat, sys, zipfile
+          from pathlib import Path
+          dest = Path("src").resolve()
+          with zipfile.ZipFile("project.zip") as z:
+              items = z.infolist()
+              if len(items) > 5000 or sum(i.file_size for i in items) > 300_000_000:
+                  sys.exit("project.zip terlalu besar")
+              for i in items:
+                  target = (dest / i.filename).resolve()
+                  if not target.is_relative_to(dest) or stat.S_ISLNK(i.external_attr >> 16):
+                      sys.exit(f"entri berbahaya: {i.filename}")
+              z.extractall(dest)
+          PY
+          test -f src/settings.gradle.kts
+          mkdir -p logs
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Rust
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal \
+            --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          rustup default 1.97.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/rust
+
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.4"
+
+      - name: cargo test
+        working-directory: src/rust
+        run: cargo test --locked 2>&1 | tee ../../logs/cargo-test.log
+
+      - name: Build inti Rust dan binding Kotlin
+        run: bash src/scripts/build-rust.sh 2>&1 | tee logs/rust-build.log
+
+      - name: Siapkan keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "VARIANT=Release" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Secret KEYSTORE_BASE64 belum ada, membuat APK debug"
+            echo "VARIANT=Debug" >> "$GITHUB_ENV"
+          fi
+
+      - name: Unit test dan APK
+        working-directory: src
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle testDebugUnitTest "assemble$VARIANT" --stacktrace 2>&1 | tee ../logs/gradle.log
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: src/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: logs
+          path: |
+            logs/
+            src/app/build/reports/
+          if-no-files-found: ignore
